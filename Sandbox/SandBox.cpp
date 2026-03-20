@@ -867,6 +867,381 @@ private:
     glm::vec3 m_CrossSectionColor = glm::vec3(1.0f, 0.8f, 0.2f);
 };
 
+// ============================================================
+// Pass 0  正常场景渲染 (ScenePhong)
+// Pass 1  高亮物体深度预写入 (HighlightDepthPass)
+// Pass 2  高亮物体叠色渲染 (HighlightColorPass)
+// Pass 3  后处理合成 (HighlightCompositePass)
+// ============================================================
+class HighlightDemoLayer : public Hazel::Layer
+{
+public:
+    HighlightDemoLayer()
+        : Layer("HighlightDemo"),
+          m_Camera(45.0f, 16.0f / 9.0f, 0.1f, 100.0f)
+    {
+    }
+
+    virtual void OnAttach() override
+    {
+        CreateCubeGeometry();
+        CreateScreenQuad();
+
+        m_SceneShader        = m_ShaderLibrary.Load("assets/shaders/ScenePhong.glsl");
+        m_HighlightDepthShader = m_ShaderLibrary.Load("assets/shaders/HighlightDepth.glsl");
+        m_HighlightColorShader = m_ShaderLibrary.Load("assets/shaders/HighlightColor.glsl");
+        m_CompositeShader    = m_ShaderLibrary.Load("assets/shaders/HighlightComposite.glsl");
+
+        uint32_t w = Hazel::Application::Get().GetWindow().GetWidth();
+        uint32_t h = Hazel::Application::Get().GetWindow().GetHeight();
+        CreateFramebuffers(w, h);
+
+        m_CameraPosition = glm::vec3(3.0f, 3.0f, 5.0f);
+        m_Camera.SetPosition(m_CameraPosition);
+        m_Camera.LookAt(glm::vec3(0.0f));
+
+        glEnable(GL_DEPTH_TEST);
+    }
+
+    virtual void OnUpdate(Hazel::Timestep ts) override
+    {
+        UpdateCamera(ts);
+
+        uint32_t w = Hazel::Application::Get().GetWindow().GetWidth();
+        uint32_t h = Hazel::Application::Get().GetWindow().GetHeight();
+        if (w == 0 || h == 0) return;
+
+        auto sceneShader   = std::dynamic_pointer_cast<Hazel::OpenGLShader>(m_SceneShader);
+        auto depthShader   = std::dynamic_pointer_cast<Hazel::OpenGLShader>(m_HighlightDepthShader);
+        auto colorShader   = std::dynamic_pointer_cast<Hazel::OpenGLShader>(m_HighlightColorShader);
+        auto compShader    = std::dynamic_pointer_cast<Hazel::OpenGLShader>(m_CompositeShader);
+
+        glm::mat4 vp = m_Camera.GetViewProjectionMatrix();
+        glm::vec3 lightPos(5.0f, 5.0f, 5.0f);
+
+        // Object transforms
+        glm::mat4 wallTransform = glm::translate(glm::mat4(1.0f), glm::vec3(0.5f, 0.0f, 1.8f))
+                                * glm::scale(glm::mat4(1.0f), glm::vec3(4.0f, 3.0f, 0.12f));
+        glm::mat4 cubeTransform = glm::mat4(1.0f);
+        glm::mat4 backTransform = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.3f, -2.5f))
+                                * glm::scale(glm::mat4(1.0f), glm::vec3(0.7f));
+
+        // ======== Pass 0: Scene Render ========
+        m_SceneFBO->Bind();
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDisable(GL_BLEND);
+        glClearColor(0.15f, 0.15f, 0.15f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        sceneShader->Bind();
+        sceneShader->UploadUniformMat4("u_ViewProjection", vp);
+        sceneShader->UploadUniformFloat3("u_LightPos", lightPos);
+        sceneShader->UploadUniformFloat3("u_ViewPos", m_CameraPosition);
+
+        // Wall A (occluder)
+        sceneShader->UploadUniformMat4("u_Transform", wallTransform);
+        sceneShader->UploadUniformMat4("u_Model", wallTransform);
+        sceneShader->UploadUniformFloat3("u_Color", m_WallColor);
+        m_CubeVA->Bind();
+        Hazel::RenderCommand::DrawIndexed(m_CubeVA);
+
+        // Object B (the cube to be highlighted)
+        sceneShader->UploadUniformMat4("u_Transform", cubeTransform);
+        sceneShader->UploadUniformMat4("u_Model", cubeTransform);
+        sceneShader->UploadUniformFloat3("u_Color", m_CubeColor);
+        m_CubeVA->Bind();
+        Hazel::RenderCommand::DrawIndexed(m_CubeVA);
+
+        // Object C (behind B)
+        sceneShader->UploadUniformMat4("u_Transform", backTransform);
+        sceneShader->UploadUniformMat4("u_Model", backTransform);
+        sceneShader->UploadUniformFloat3("u_Color", m_BackCubeColor);
+        m_CubeVA->Bind();
+        Hazel::RenderCommand::DrawIndexed(m_CubeVA);
+
+        m_SceneFBO->Unbind();
+
+        // ======== Pass 1: Highlight Depth Pre-write ========
+        m_HighlightFBO->Bind();
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        if (m_EnableHighlight)
+        {
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            depthShader->Bind();
+            depthShader->UploadUniformMat4("u_ViewProjection", vp);
+            depthShader->UploadUniformMat4("u_Transform", cubeTransform);
+            m_CubeVA->Bind();
+            Hazel::RenderCommand::DrawIndexed(m_CubeVA);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+            // ======== Pass 2: Highlight Color Render ========
+            glDepthMask(GL_FALSE);
+            glDepthFunc(GL_LEQUAL);
+
+            colorShader->Bind();
+            colorShader->UploadUniformMat4("u_ViewProjection", vp);
+            colorShader->UploadUniformMat4("u_Transform", cubeTransform);
+            colorShader->UploadUniformFloat4("u_HighlightColor", m_HighlightColor);
+            m_CubeVA->Bind();
+            Hazel::RenderCommand::DrawIndexed(m_CubeVA);
+
+            glDepthMask(GL_TRUE);
+            glDepthFunc(GL_LESS);
+        }
+
+        m_HighlightFBO->Unbind();
+
+        // ======== Pass 3: Composite ========
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, w, h);
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        compShader->Bind();
+        compShader->UploadUniformInt("u_SceneTex", 0);
+        compShader->UploadUniformInt("u_HighlightTex", 1);
+        compShader->UploadUniformFloat2("u_TexelSize",
+            glm::vec2(1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h)));
+        compShader->UploadUniformInt("u_EnableHighlight", m_EnableHighlight ? 1 : 0);
+
+        glBindTextureUnit(0, m_SceneFBO->GetColorAttachmentRendererID(0));
+        glBindTextureUnit(1, m_HighlightFBO->GetColorAttachmentRendererID(0));
+
+        m_ScreenQuadVA->Bind();
+        Hazel::RenderCommand::DrawIndexed(m_ScreenQuadVA);
+
+        glEnable(GL_DEPTH_TEST);
+    }
+
+    virtual void OnImGuiRender() override
+    {
+        ImGui::Begin("Highlight Control");
+
+        ImGui::Checkbox("Enable Highlight", &m_EnableHighlight);
+        ImGui::Spacing();
+
+        ImGui::Text("Highlight Color (RGBA)");
+        ImGui::ColorEdit4("##hlcolor", glm::value_ptr(m_HighlightColor));
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Text("Scene Object Colors");
+        ImGui::ColorEdit3("Wall A", glm::value_ptr(m_WallColor));
+        ImGui::ColorEdit3("Cube B (target)", glm::value_ptr(m_CubeColor));
+        ImGui::ColorEdit3("Cube C (behind)", glm::value_ptr(m_BackCubeColor));
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Text("Camera");
+        ImGui::Text("Right-drag to rotate, Q/E to zoom");
+        ImGui::SliderFloat("Rotate Speed", &m_CameraRotateSpeed, 0.1f, 5.0f);
+
+        ImGui::End();
+    }
+
+    void OnEvent(Hazel::Event& event) override {}
+
+private:
+    // ---------- geometry helpers ----------
+    void CreateCubeGeometry()
+    {
+        float v[] = {
+            -0.5f,-0.5f, 0.5f,  0, 0, 1,  0,0,
+             0.5f,-0.5f, 0.5f,  0, 0, 1,  1,0,
+             0.5f, 0.5f, 0.5f,  0, 0, 1,  1,1,
+            -0.5f, 0.5f, 0.5f,  0, 0, 1,  0,1,
+
+            -0.5f,-0.5f,-0.5f,  0, 0,-1,  1,0,
+            -0.5f, 0.5f,-0.5f,  0, 0,-1,  1,1,
+             0.5f, 0.5f,-0.5f,  0, 0,-1,  0,1,
+             0.5f,-0.5f,-0.5f,  0, 0,-1,  0,0,
+
+            -0.5f,-0.5f,-0.5f, -1, 0, 0,  0,0,
+            -0.5f,-0.5f, 0.5f, -1, 0, 0,  1,0,
+            -0.5f, 0.5f, 0.5f, -1, 0, 0,  1,1,
+            -0.5f, 0.5f,-0.5f, -1, 0, 0,  0,1,
+
+             0.5f,-0.5f,-0.5f,  1, 0, 0,  1,0,
+             0.5f, 0.5f,-0.5f,  1, 0, 0,  1,1,
+             0.5f, 0.5f, 0.5f,  1, 0, 0,  0,1,
+             0.5f,-0.5f, 0.5f,  1, 0, 0,  0,0,
+
+            -0.5f, 0.5f,-0.5f,  0, 1, 0,  0,1,
+            -0.5f, 0.5f, 0.5f,  0, 1, 0,  0,0,
+             0.5f, 0.5f, 0.5f,  0, 1, 0,  1,0,
+             0.5f, 0.5f,-0.5f,  0, 1, 0,  1,1,
+
+            -0.5f,-0.5f,-0.5f,  0,-1, 0,  0,0,
+             0.5f,-0.5f,-0.5f,  0,-1, 0,  1,0,
+             0.5f,-0.5f, 0.5f,  0,-1, 0,  1,1,
+            -0.5f,-0.5f, 0.5f,  0,-1, 0,  0,1
+        };
+        uint32_t idx[] = {
+             0, 1, 2,  2, 3, 0,
+             4, 5, 6,  6, 7, 4,
+             8, 9,10, 10,11, 8,
+            12,13,14, 14,15,12,
+            16,17,18, 18,19,16,
+            20,21,22, 22,23,20
+        };
+
+        m_CubeVA.reset(Hazel::VertexArray::Create());
+        Hazel::Ref<Hazel::VertexBuffer> vb;
+        vb.reset(Hazel::VertexBuffer::Create(v, sizeof(v)));
+        vb->SetLayout({
+            { Hazel::ShaderDataType::Float3, "a_Position" },
+            { Hazel::ShaderDataType::Float3, "a_Normal"   },
+            { Hazel::ShaderDataType::Float2, "a_TexCoord" }
+        });
+        m_CubeVA->AddVertexBuffer(vb);
+        Hazel::Ref<Hazel::IndexBuffer> ib;
+        ib.reset(Hazel::IndexBuffer::Create(idx, sizeof(idx)/sizeof(uint32_t)));
+        m_CubeVA->SetIndexBuffer(ib);
+    }
+
+    void CreateScreenQuad()
+    {
+        float v[] = {
+            -1.0f, -1.0f, 0.0f,  0.0f, 0.0f,
+             1.0f, -1.0f, 0.0f,  1.0f, 0.0f,
+             1.0f,  1.0f, 0.0f,  1.0f, 1.0f,
+            -1.0f,  1.0f, 0.0f,  0.0f, 1.0f
+        };
+        uint32_t idx[] = { 0, 1, 2, 2, 3, 0 };
+
+        m_ScreenQuadVA.reset(Hazel::VertexArray::Create());
+        Hazel::Ref<Hazel::VertexBuffer> vb;
+        vb.reset(Hazel::VertexBuffer::Create(v, sizeof(v)));
+        vb->SetLayout({
+            { Hazel::ShaderDataType::Float3, "a_Position" },
+            { Hazel::ShaderDataType::Float2, "a_TexCoord" }
+        });
+        m_ScreenQuadVA->AddVertexBuffer(vb);
+        Hazel::Ref<Hazel::IndexBuffer> ib;
+        ib.reset(Hazel::IndexBuffer::Create(idx, 6));
+        m_ScreenQuadVA->SetIndexBuffer(ib);
+    }
+
+    void CreateFramebuffers(uint32_t w, uint32_t h)
+    {
+        {
+            Hazel::FramebufferSpecification spec;
+            spec.Width  = w;
+            spec.Height = h;
+            spec.Attachments = {
+                Hazel::FramebufferTextureFormat::RGBA8,
+                Hazel::FramebufferTextureFormat::DEPTH24STENCIL8
+            };
+            m_SceneFBO = Hazel::Framebuffer::Create(spec);
+        }
+        {
+            Hazel::FramebufferSpecification spec;
+            spec.Width  = w;
+            spec.Height = h;
+            spec.Attachments = {
+                Hazel::FramebufferTextureFormat::RGBA8,
+                Hazel::FramebufferTextureFormat::DEPTH24STENCIL8
+            };
+            m_HighlightFBO = Hazel::Framebuffer::Create(spec);
+        }
+    }
+
+    // ---------- camera ----------
+    void UpdateCamera(Hazel::Timestep ts)
+    {
+        if (Hazel::Input::IsMouseButtonPressed(1))
+        {
+            auto [x, y] = Hazel::Input::GetMousePosition();
+            if (!m_IsRotating)
+            {
+                m_IsRotating = true;
+                m_LastMouseX = x;
+                m_LastMouseY = y;
+            }
+            else
+            {
+                float dx = (x - m_LastMouseX) * m_CameraRotateSpeed * 0.1f;
+                float dy = (y - m_LastMouseY) * m_CameraRotateSpeed * 0.1f;
+                m_CameraYaw   += dx;
+                m_CameraPitch -= dy;
+                m_CameraPitch = glm::clamp(m_CameraPitch, -89.0f, 89.0f);
+                m_LastMouseX = x;
+                m_LastMouseY = y;
+                UpdateCameraPosition();
+            }
+        }
+        else
+        {
+            m_IsRotating = false;
+        }
+
+        if (Hazel::Input::IsKeyPressed(static_cast<int>(HZ_KEY_Q)))
+        {
+            m_CameraDistance -= 2.0f * ts;
+            if (m_CameraDistance < 1.0f) m_CameraDistance = 1.0f;
+            UpdateCameraPosition();
+        }
+        if (Hazel::Input::IsKeyPressed(static_cast<int>(HZ_KEY_E)))
+        {
+            m_CameraDistance += 2.0f * ts;
+            if (m_CameraDistance > 20.0f) m_CameraDistance = 20.0f;
+            UpdateCameraPosition();
+        }
+    }
+
+    void UpdateCameraPosition()
+    {
+        float yr = glm::radians(m_CameraYaw);
+        float pr = glm::radians(m_CameraPitch);
+        m_CameraPosition.x = m_CameraDistance * cos(pr) * cos(yr);
+        m_CameraPosition.y = m_CameraDistance * sin(pr);
+        m_CameraPosition.z = m_CameraDistance * cos(pr) * sin(yr);
+        m_Camera.SetPosition(m_CameraPosition);
+        m_Camera.LookAt(glm::vec3(0.0f));
+    }
+
+    // ---------- members ----------
+    Hazel::ShaderLibrary m_ShaderLibrary;
+    Hazel::Ref<Hazel::Shader> m_SceneShader;
+    Hazel::Ref<Hazel::Shader> m_HighlightDepthShader;
+    Hazel::Ref<Hazel::Shader> m_HighlightColorShader;
+    Hazel::Ref<Hazel::Shader> m_CompositeShader;
+
+    Hazel::Ref<Hazel::VertexArray> m_CubeVA;
+    Hazel::Ref<Hazel::VertexArray> m_ScreenQuadVA;
+
+    Hazel::Ref<Hazel::Framebuffer> m_SceneFBO;
+    Hazel::Ref<Hazel::Framebuffer> m_HighlightFBO;
+
+    Hazel::PerspectiveCamera m_Camera;
+    glm::vec3 m_CameraPosition;
+    float m_CameraDistance = 6.0f;
+    float m_CameraYaw   = 60.0f;
+    float m_CameraPitch = 25.0f;
+    float m_CameraRotateSpeed = 2.0f;
+    bool  m_IsRotating  = false;
+    float m_LastMouseX  = 0.0f;
+    float m_LastMouseY  = 0.0f;
+
+    // scene colours
+    glm::vec3 m_WallColor     = glm::vec3(0.65f, 0.65f, 0.65f);
+    glm::vec3 m_CubeColor     = glm::vec3(0.3f, 0.6f, 0.9f);
+    glm::vec3 m_BackCubeColor = glm::vec3(0.8f, 0.3f, 0.2f);
+
+    // highlight settings
+    bool      m_EnableHighlight = true;
+    glm::vec4 m_HighlightColor  = glm::vec4(0.2f, 0.45f, 0.9f, 0.5f);
+};
+
 class Sandbox : public Hazel::Application
 {
 public:
@@ -874,7 +1249,8 @@ public:
     {
         // PushLayer(new ExampleLayer());
         // PushLayer(new BrushLayer());
-        PushLayer(new CrossSectionLayer());
+        // PushLayer(new CrossSectionLayer());
+        PushLayer(new HighlightDemoLayer());
     }
 
     ~Sandbox()
